@@ -1,214 +1,248 @@
 #!/usr/bin/env python3
-"""
-GPU 空跑程序 - 保持 GPU 利用率在目标范围，支持定时自动停止
-用法:
-    python3 gpu_idle_run.py [选项]
+"""GPU 空跑程序。默认单卡，多卡时每个可见设备使用独立进程。
 
-选项:
-    --duration      运行时长，单位: 小时，支持小数（如 1.5 表示 1.5小时）
-                    不填则一直运行直到手动 Ctrl+C
-    --target-util   目标 GPU 利用率百分比（默认 60，范围 10~95）
-    --device        使用的 GPU 编号（默认 0）
-    --check-interval 每次状态打印的间隔秒数（默认 2）
+示例
+  python gpu_idle_run.py --list
+  python gpu_idle_run.py --duration 0.5
+  python gpu_idle_run.py --device 0 --device 2 --duration 1
+  python gpu_idle_run.py --all --duration 2 --target-util 60
 
-示例:
-    python3 gpu_idle_run.py
-    python3 gpu_idle_run.py --duration 2
-    python3 gpu_idle_run.py --duration 0.5 --target-util 75
-    python3 gpu_idle_run.py --duration 8 --target-util 50 --device 0
+编号按 PyTorch 进程可见顺序排列，受 CUDA_VISIBLE_DEVICES 影响。
+本程序只在选定设备上持续运行，训练前请先停止。按 Ctrl+C 可退出。
 """
 
 import argparse
-import time
-import sys
+import math
+import multiprocessing as mp
 import signal
-import threading
-
-try:
-    import torch
-except ImportError:
-    print("[错误] 未找到 PyTorch，请先安装: pip install torch")
-    sys.exit(1)
-
-# ──────────────────────────────────────────────
-# 全局停止标志
-# ──────────────────────────────────────────────
-stop_event = threading.Event()
+import sys
+import time
+from contextlib import contextmanager
 
 
-def signal_handler(sig, frame):
-    print("\n[信号] 收到中断信号，正在退出...")
-    stop_event.set()
+def positive(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("请输入大于 0 的有限数值")
+    return number
 
 
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
+def duty_percent(value):
+    percent = int(value)
+    if not 10 <= percent <= 95:
+        raise argparse.ArgumentTypeError("占空比范围为 10 至 95")
+    return percent
 
 
-# ──────────────────────────────────────────────
-# 参数解析
-# ──────────────────────────────────────────────
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="GPU 空跑程序 - 维持 GPU 利用率并支持定时停止",
+        description="定时 GPU 负载，默认只使用可见设备 0",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
+        allow_abbrev=False,
     )
+    devices = parser.add_mutually_exclusive_group()
+    devices.add_argument(
+        "--device",
+        action="append",
+        type=int,
+        metavar="N",
+        help="指定可见设备编号，可重复，如 --device 0 --device 2",
+    )
+    devices.add_argument("--all", action="store_true", help="使用所有可见 GPU")
+    devices.add_argument("--list", action="store_true", help="列出 PyTorch 可见设备后退出")
     parser.add_argument(
         "--duration",
-        type=float,
-        default=None,
-        help="运行时长（小时），不填则永久运行。例: 2 表示2小时，0.5 表示30分钟",
+        type=positive,
+        metavar="HOURS",
+        help="每张卡的运行时长（小时），省略时运行至手动停止",
     )
     parser.add_argument(
         "--target-util",
-        type=int,
+        type=duty_percent,
         default=60,
-        help="目标 GPU 利用率百分比（默认60，范围10~95）",
-    )
-    parser.add_argument(
-        "--device",
-        type=int,
-        default=0,
-        help="使用的 GPU 编号（默认0）",
+        metavar="PERCENT",
+        help="计算占空比，10 至 95，默认 60。实测利用率可能不同",
     )
     parser.add_argument(
         "--check-interval",
-        type=float,
+        type=positive,
         default=2.0,
-        help="状态打印间隔秒数（默认2秒）",
+        metavar="SECONDS",
+        help="进度输出间隔（秒），默认 2",
     )
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.duration is not None and not math.isfinite(args.duration * 3600):
+        parser.error("运行时长超出范围")
+    return args
 
 
-# ──────────────────────────────────────────────
-# 根据目标利用率选择矩阵大小
-# ──────────────────────────────────────────────
-def util_to_matrix_size(target_util: int) -> int:
-    """
-    将目标利用率映射到矩阵尺寸（RTX 4090 参考值）。
-    线性插值: 10% -> 512, 95% -> 8192
-    """
-    low, high = 512, 8192
-    size = int(low + (high - low) * (target_util - 10) / (95 - 10))
-    # 对齐到64的倍数，更高效
-    size = max(512, (size // 64) * 64)
-    return size
+def selected_devices(args, count):
+    if count <= 0:
+        raise ValueError("未检测到可用 CUDA 设备")
+    devices = list(range(count)) if args.all else (args.device or [0])
+    if any(i < 0 or i >= count for i in devices):
+        raise ValueError(f"设备编号超出范围，当前可见编号为 0 至 {count - 1}")
+    if len(set(devices)) != len(devices):
+        raise ValueError("同一设备只能指定一次")
+    return devices
 
 
-# ──────────────────────────────────────────────
-# 主运行循环
-# ──────────────────────────────────────────────
-def run(args):
-    device_id = args.device
-    target_util = max(10, min(95, args.target_util))
-    check_interval = args.check_interval
+def util_to_matrix_size(percent):
+    # 沿用原脚本的显存规模。占空比由每个周期中的计算时长决定。
+    size = 512 + (8192 - 512) * (percent - 10) // 85
+    return size // 64 * 64
 
-    if not torch.cuda.is_available():
-        print("[错误] 当前环境不支持 CUDA，无法运行 GPU 空跑程序")
-        sys.exit(1)
 
-    if device_id >= torch.cuda.device_count():
-        print(
-            f"[错误] 不存在 GPU:{device_id}，"
-            f"当前共有 {torch.cuda.device_count()} 块 GPU"
-        )
-        sys.exit(1)
+def clock_text(seconds):
+    hours, rem = divmod(int(max(0, seconds)), 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
-    device = torch.device(f"cuda:{device_id}")
-    gpu_name = torch.cuda.get_device_name(device_id)
 
-    # 计算结束时间
-    if args.duration is not None:
-        end_time = time.time() + args.duration * 3600
-        duration_str = f"{args.duration} 小时"
-    else:
-        end_time = None
-        duration_str = "永久（手动 Ctrl+C 停止）"
+def load_gpu(index, args, stopped):
+    """每次乘法后同步，避免休息时 GPU 仍有排队的计算。"""
+    import torch
 
-    print("=" * 56)
-    print("              GPU 空跑程序 启动")
-    print("=" * 56)
-    print(f"  GPU          : {gpu_name} (cuda:{device_id})")
-    print(f"  目标利用率   : {target_util}%")
-    print(f"  运行时长     : {duration_str}")
-    print(f"  调整间隔     : {check_interval} 秒")
-    print("=" * 56)
-    print("  按 Ctrl+C 可随时手动停止")
-    print("=" * 56)
-    print()
-
-    # 根据利用率目标计算矩阵尺寸
-    mat_size = util_to_matrix_size(target_util)
-
-    # 预分配固定大小矩阵（不会增长）
-    a = torch.randn(mat_size, mat_size, device=device, dtype=torch.float32)
-    b = torch.randn(mat_size, mat_size, device=device, dtype=torch.float32)
-    c = torch.empty(mat_size, mat_size, device=device, dtype=torch.float32)
-
-    start_time = time.time()
-    iteration = 0
-    last_report_time = start_time
-
-    try:
-        while not stop_event.is_set():
-            now = time.time()
-
-            # 检查定时结束
-            if end_time is not None and now >= end_time:
-                print(f"\n[定时] 已达到设定时长 {args.duration} 小时，自动停止。")
+    device = torch.device(f"cuda:{index}")
+    size = util_to_matrix_size(args.target_util)
+    tag = f"[{device}]"
+    with torch.no_grad():
+        a = torch.full((size, size), 1.0 / size, dtype=torch.float32, device=device)
+        b = torch.ones_like(a)
+        c = torch.empty_like(a)
+        torch.cuda.synchronize(device)
+        start = time.monotonic()
+        end = start + args.duration * 3600 if args.duration is not None else math.inf
+        report = start + args.check_interval
+        count = 0
+        period = 0.2
+        while not stopped():
+            now = time.monotonic()
+            if now >= end:
                 break
-
-            # 核心：GPU 矩阵乘法空跑
-            torch.mm(a, b, out=c)
-            torch.cuda.synchronize(device)
-            iteration += 1
-
-            # 定期打印状态
-            if now - last_report_time >= check_interval:
-                total_elapsed = now - start_time
-                total_h = int(total_elapsed // 3600)
-                total_m = int((total_elapsed % 3600) // 60)
-                total_s = int(total_elapsed % 60)
-
-                remaining_str = ""
-                if end_time is not None:
-                    remaining = end_time - now
-                    rh = int(remaining // 3600)
-                    rm = int((remaining % 3600) // 60)
-                    rs = int(remaining % 60)
-                    remaining_str = f" | 剩余 {rh:02d}:{rm:02d}:{rs:02d}"
-
-                mem_alloc = torch.cuda.memory_allocated(device) / 1024 ** 2
-                mem_resv = torch.cuda.memory_reserved(device) / 1024 ** 2
-
-                print(
-                    f" [运行 {total_h:02d}:{total_m:02d}:{total_s:02d}{remaining_str}]"
-                    f" 矩阵: {mat_size}x{mat_size}"
-                    f" 迭代: {iteration:,} 次"
-                    f" 显存: {mem_alloc:.0f}/{mem_resv:.0f} MB"
+            # 最后不足一个周期时，按剩余时长分配计算和休息。
+            finish = min(end, now + period)
+            active_until = now + (finish - now) * args.target_util / 100
+            while time.monotonic() < active_until:
+                torch.mm(a, b, out=c)
+                torch.cuda.synchronize(device)
+                count += 1
+            delay = finish - time.monotonic()
+            if delay > 0 and not stopped():
+                time.sleep(delay)
+            now = time.monotonic()
+            if now >= report:
+                alloc = torch.cuda.memory_allocated(device) / 2**20
+                reserved = torch.cuda.memory_reserved(device) / 2**20
+                remaining = (
+                    f" | 剩余 {clock_text(math.ceil(end - now))}" if args.duration else ""
                 )
-                last_report_time = now
+                print(
+                    f"{tag} 运行 {clock_text(now - start)}{remaining} | "
+                    f"迭代 {count:,} | 张量/预留 {alloc:.0f}/{reserved:.0f} MiB",
+                    flush=True,
+                )
+                report = now + args.check_interval
+        print(f"{tag} 已停止 | {time.monotonic() - start:.2f} 秒 | 迭代 {count:,}", flush=True)
 
-    except Exception as e:
-        print(f"\n[异常] {e}")
+
+@contextmanager
+def interrupts():
+    # 信号处理器只记录信号，主循环负责通知子进程，避免重复获取进程锁。
+    received = []
+
+    def halt(signum, _frame):
+        received.append(signum)
+
+    old = {s: signal.signal(s, halt) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield received
     finally:
-        del a, b, c
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
+def run_device(index, args, stopped):
+    import torch
+
+    torch.cuda.set_device(index)
+    label = torch.cuda.get_device_name(index)
+    duration = f"{args.duration} 小时" if args.duration else "运行至手动停止"
+    print(
+        f"[cuda:{index}] {label} | 计算占空比 {args.target_util}% | "
+        f"矩阵边长 {util_to_matrix_size(args.target_util)} | {duration}",
+        flush=True,
+    )
+    try:
+        load_gpu(index, args, stopped)
+    finally:
         torch.cuda.empty_cache()
 
-    total_elapsed = time.time() - start_time
-    total_h = int(total_elapsed // 3600)
-    total_m = int((total_elapsed % 3600) // 60)
-    total_s = int(total_elapsed % 60)
-    print()
-    print("=" * 56)
-    print(f" 程序已停止，共运行 {total_h:02d}:{total_m:02d}:{total_s:02d}，迭代 {iteration:,} 次")
-    print("=" * 56)
+
+def worker(index, args, event):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    parent = mp.parent_process()
+    try:
+        run_device(index, args, lambda: event.is_set() or not parent.is_alive())
+    except Exception as exc:
+        print(f"[cuda:{index}] {exc}", file=sys.stderr, flush=True)
+        event.set()
+        raise SystemExit(1) from exc
 
 
-# ──────────────────────────────────────────────
-# 入口
-# ──────────────────────────────────────────────
+def run_many(devices, args, signals):
+    ctx = mp.get_context("spawn")
+    event = ctx.Event()
+    jobs = []
+    try:
+        for index in devices:
+            if signals or event.is_set():
+                break
+            process = ctx.Process(target=worker, args=(index, args, event))
+            process.start()
+            jobs.append(process)
+        while not signals and not event.is_set():
+            if any(job.exitcode not in (None, 0) for job in jobs):
+                return 1
+            if all(job.exitcode == 0 for job in jobs):
+                return 0
+            # Windows 上 Ctrl+C 可中断进程 Event.wait，轮询时只暂停主线程。
+            time.sleep(0.1)
+        return 128 + signals[0] if signals else 1
+    finally:
+        event.set()
+        limit = time.monotonic() + 5
+        for job in jobs:
+            job.join(max(0, limit - time.monotonic()))
+            if job.is_alive():
+                job.kill()
+                job.join()
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        import torch
+
+        count = torch.cuda.device_count()
+        devices = selected_devices(args, count)
+        if args.list:
+            for index in range(count):
+                print(f"cuda:{index}  {torch.cuda.get_device_name(index)}")
+            return 0
+        print(f"设备 {devices} | 按 Ctrl+C 停止全部进程", flush=True)
+        with interrupts() as signals:
+            if len(devices) > 1:
+                return run_many(devices, args, signals)
+            run_device(devices[0], args, lambda: bool(signals))
+            return 128 + signals[0] if signals else 0
+    except ImportError as exc:
+        print(f"请安装支持 CUDA 的 PyTorch。{exc}", file=sys.stderr)
+    except (ValueError, RuntimeError, OSError, AssertionError) as exc:
+        print(f"运行失败。{exc}", file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    args = parse_args()
-    run(args)
+    raise SystemExit(main())
